@@ -30,6 +30,11 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.TreeSet;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Vollständig lokale Stapelkonvertierung von Videos und Audiodateien.
@@ -60,9 +65,20 @@ final class Converter {
     private final Context ctx;
     private final JobState st;
 
+    /** How many files are converted at the same time. */
+    private static final int PARALLEL_FILES = 3;
+
     private long[] weights;
-    private long weightBefore;
     private long weightTotal;
+    private double[] fractions;
+    private double weightedDone;
+
+    /** Files being converted right now. The lowest one is shown in the UI. */
+    private final TreeSet<Integer> active = new TreeSet<>();
+    /** Only one file at a time may pick an output name and create the document. */
+    private final Object createLock = new Object();
+    private final AtomicInteger successCount = new AtomicInteger();
+    private final AtomicInteger errorCount = new AtomicInteger();
 
     Converter(Context context, JobState state) {
         this.ctx = context;
@@ -74,8 +90,6 @@ final class Converter {
     // ─────────────────────────────────────────────────────────────────────────
 
     void runBatch() {
-        int successCount = 0;
-        int errorCount   = 0;
         List<MediaItem> items = new ArrayList<>(st.items);
         int total = items.size();
         String outputMime = st.aacOutput ? "audio/aac" : "audio/mpeg";
@@ -87,105 +101,148 @@ final class Converter {
         computeWeights(items);
         long batchStart = SystemClock.elapsedRealtime();
 
-        for (int index = 0; index < total; index++) {
-            if (st.cancelRequested) { markRemainingStopped(items, index); break; }
-
-            MediaItem item = items.get(index);
-            item.status = MediaItem.STATUS_WORKING;
-            st.currentIndex = index;
-            st.currentName = item.name;
-            st.phase = JobState.PHASE_PREPARING;
-            st.encodePercent = -1;
-            setFileFraction(index, 0d);
-            st.notifyChanged(true);
-            long fileStart = SystemClock.elapsedRealtime();
-            DebugLog.i(TAG, "File " + (index + 1) + "/" + total + ": " + item.name
-                    + " (" + (item.size >= 0 ? item.size + " bytes" : "size unknown") + ")");
-
-            File input = null;
-            List<TempOutput> outputs = new ArrayList<>();
-            List<Uri> createdDocs   = new ArrayList<>();
-            final int fileIndex = index;
-
-            try {
-                ensureCacheCapacity(item.size);
-                File workDir = new File(ctx.getCacheDir(), WORK_DIR);
-                if (!workDir.exists() && !workDir.mkdirs()) {
-                    throw new IOException(ctx.getString(R.string.err_temp_dir));
-                }
-                input = File.createTempFile("src-", inferExt(item.name), workDir);
-                copyUriToFile(item.uri, input, item.size, copied -> {
-                    if (item.size > 0) setFileFraction(fileIndex, SHARE_COPY * copied / (double) item.size);
-                });
-                DebugLog.i(TAG, "Copied to cache: " + input.length() + " bytes");
-
-                if (st.cancelRequested) throw new IOException(ctx.getString(R.string.err_stopped));
-
-                // Dekodieren + Enkodieren (gibt ≥1 Ausgabedatei zurück)
-                st.phase = JobState.PHASE_ENCODING;
-                setFileFraction(index, SHARE_COPY);
-                outputs = convert(input, index);
-
-                if (st.cancelRequested) throw new IOException(ctx.getString(R.string.err_stopped));
-
-                // Alle Ausgabedateien in den Zielordner kopieren
-                st.phase = JobState.PHASE_SAVING;
-                st.saveParts = outputs.size();
-                long totalOut = 0;
-                for (TempOutput o : outputs) totalOut += o.file.length();
-                long written = 0;
-                for (int k = 0; k < outputs.size(); k++) {
-                    TempOutput out = outputs.get(k);
-                    if (!out.file.isFile() || out.file.length() == 0L) {
-                        throw new IOException(ctx.getString(R.string.generic_error));
-                    }
-                    st.savePart = k + 1;
-                    st.notifyProgress();
-                    Uri doc = createOutputDocument(out.suggestedName, outputMime);
-                    createdDocs.add(doc);
-                    final long base = written;
-                    final long all = Math.max(1L, totalOut);
-                    copyFileToUri(out.file, doc, copiedNow ->
-                            setFileFraction(fileIndex, SHARE_COPY + SHARE_ENCODE
-                                    + (1d - SHARE_COPY - SHARE_ENCODE) * (base + copiedNow) / (double) all));
-                    written += out.file.length();
-                    DebugLog.i(TAG, "Saved: " + out.suggestedName + " (" + out.file.length() + " bytes)");
-                }
-
-                item.status = MediaItem.STATUS_DONE;
-                successCount++;
-                DebugLog.i(TAG, "File done in " + (SystemClock.elapsedRealtime() - fileStart) + " ms, "
-                        + outputs.size() + " output file(s)");
-
-            } catch (Throwable e) {
-                if (st.cancelRequested) {
-                    item.status = MediaItem.STATUS_STOPPED;
-                    item.message = null;
-                    DebugLog.i(TAG, "File stopped by user or time limit");
-                } else {
-                    item.status  = MediaItem.STATUS_ERROR;
-                    item.message = friendlyError(e);
-                    errorCount++;
-                    DebugLog.e(TAG, "File failed: " + item.name, e);
-                }
-                for (Uri doc : createdDocs) {
-                    try { DocumentsContract.deleteDocument(ctx.getContentResolver(), doc); }
-                    catch (Exception ignored) {}
-                }
-            } finally {
-                deleteQuietly(input);
-                for (TempOutput out : outputs) deleteQuietly(out.file);
-            }
-
-            setFileFraction(index, 1d);
-            st.notifyChanged(true);
-            if (st.cancelRequested) { markRemainingStopped(items, index + 1); break; }
+        ExecutorService pool = Executors.newFixedThreadPool(PARALLEL_FILES);
+        for (int i = 0; i < total; i++) {
+            final int index = i;
+            pool.execute(() -> {
+                if (!st.cancelRequested) convertOne(items, index, total, outputMime);
+            });
         }
+        pool.shutdown();
+        boolean interrupted = false;
+        while (!pool.isTerminated()) {
+            try {
+                pool.awaitTermination(1, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                interrupted = true;
+                st.cancelRequested = true;
+            }
+        }
+        if (interrupted) Thread.currentThread().interrupt();
+        if (st.cancelRequested) markRemainingStopped(items, 0);
 
-        DebugLog.i(TAG, "Batch end: saved=" + successCount + ", failed=" + errorCount
+        DebugLog.i(TAG, "Batch end: saved=" + successCount.get() + ", failed=" + errorCount.get()
                 + ", cancelled=" + st.cancelRequested + ", time limit=" + st.stoppedByTimeLimit
                 + ", duration=" + (SystemClock.elapsedRealtime() - batchStart) + " ms");
-        st.markFinished(successCount, errorCount);
+        st.markFinished(successCount.get(), errorCount.get());
+    }
+
+    private void convertOne(List<MediaItem> items, int index, int total, String outputMime) {
+        MediaItem item = items.get(index);
+        item.status = MediaItem.STATUS_WORKING;
+        synchronized (active) {
+            active.add(index);
+            showLeadFile(items);
+        }
+        setFileFraction(index, 0d);
+        st.notifyChanged(true);
+        long fileStart = SystemClock.elapsedRealtime();
+        DebugLog.i(TAG, "File " + (index + 1) + "/" + total + ": " + item.name
+                + " (" + (item.size >= 0 ? item.size + " bytes" : "size unknown") + ")");
+
+        File input = null;
+        List<TempOutput> outputs = new ArrayList<>();
+        List<Uri> createdDocs   = new ArrayList<>();
+        final int fileIndex = index;
+
+        try {
+            ensureCacheCapacity(item.size);
+            File workDir = new File(ctx.getCacheDir(), WORK_DIR);
+            if (!workDir.exists() && !workDir.mkdirs()) {
+                throw new IOException(ctx.getString(R.string.err_temp_dir));
+            }
+            input = File.createTempFile("src-", inferExt(item.name), workDir);
+            copyUriToFile(item.uri, input, item.size, copied -> {
+                if (item.size > 0) setFileFraction(fileIndex, SHARE_COPY * copied / (double) item.size);
+            });
+            DebugLog.i(TAG, "Copied to cache: " + input.length() + " bytes");
+
+            if (st.cancelRequested) throw new IOException(ctx.getString(R.string.err_stopped));
+
+            // Dekodieren + Enkodieren (gibt ≥1 Ausgabedatei zurück)
+            if (isLead(index)) st.phase = JobState.PHASE_ENCODING;
+            setFileFraction(index, SHARE_COPY);
+            outputs = convert(input, index, item.name);
+
+            if (st.cancelRequested) throw new IOException(ctx.getString(R.string.err_stopped));
+
+            // Alle Ausgabedateien in den Zielordner kopieren
+            if (isLead(index)) {
+                st.phase = JobState.PHASE_SAVING;
+                st.saveParts = outputs.size();
+            }
+            long totalOut = 0;
+            for (TempOutput o : outputs) totalOut += o.file.length();
+            long written = 0;
+            for (int k = 0; k < outputs.size(); k++) {
+                TempOutput out = outputs.get(k);
+                if (!out.file.isFile() || out.file.length() == 0L) {
+                    throw new IOException(ctx.getString(R.string.generic_error));
+                }
+                if (isLead(index)) st.savePart = k + 1;
+                st.notifyProgress();
+                Uri doc;
+                synchronized (createLock) {
+                    doc = createOutputDocument(out.suggestedName, outputMime);
+                }
+                createdDocs.add(doc);
+                final long base = written;
+                final long all = Math.max(1L, totalOut);
+                copyFileToUri(out.file, doc, copiedNow ->
+                        setFileFraction(fileIndex, SHARE_COPY + SHARE_ENCODE
+                                + (1d - SHARE_COPY - SHARE_ENCODE) * (base + copiedNow) / (double) all));
+                written += out.file.length();
+                DebugLog.i(TAG, "Saved: " + out.suggestedName + " (" + out.file.length() + " bytes)");
+            }
+
+            item.status = MediaItem.STATUS_DONE;
+            successCount.incrementAndGet();
+            DebugLog.i(TAG, "File " + (index + 1) + " done in " + (SystemClock.elapsedRealtime() - fileStart) + " ms, "
+                    + outputs.size() + " output file(s)");
+
+        } catch (Throwable e) {
+            if (st.cancelRequested) {
+                item.status = MediaItem.STATUS_STOPPED;
+                item.message = null;
+                DebugLog.i(TAG, "File stopped by user or time limit");
+            } else {
+                item.status  = MediaItem.STATUS_ERROR;
+                item.message = friendlyError(e);
+                errorCount.incrementAndGet();
+                DebugLog.e(TAG, "File failed: " + item.name, e);
+            }
+            for (Uri doc : createdDocs) {
+                try { DocumentsContract.deleteDocument(ctx.getContentResolver(), doc); }
+                catch (Exception ignored) {}
+            }
+        } finally {
+            deleteQuietly(input);
+            for (TempOutput out : outputs) deleteQuietly(out.file);
+        }
+
+        setFileFraction(index, 1d);
+        synchronized (active) {
+            active.remove(index);
+            showLeadFile(items);
+        }
+        st.notifyChanged(true);
+    }
+
+    private boolean isLead(int index) {
+        synchronized (active) {
+            return !active.isEmpty() && active.first() == index;
+        }
+    }
+
+    /** Call while holding the lock on {@link #active}. */
+    private void showLeadFile(List<MediaItem> items) {
+        if (active.isEmpty()) return;
+        int lead = active.first();
+        if (st.currentIndex == lead && items.get(lead).name.equals(st.currentName)) return;
+        st.currentIndex = lead;
+        st.currentName = items.get(lead).name;
+        st.phase = JobState.PHASE_PREPARING;
+        st.encodePercent = -1;
     }
 
     private String describeCut() {
@@ -204,16 +261,18 @@ final class Converter {
             weightTotal += weights[i];
         }
         if (weightTotal <= 0) weightTotal = 1;
+        fractions = new double[n];
+        weightedDone = 0d;
     }
 
-    /** Setzt den Gesamtfortschritt anhand des Fortschritts (0..1) der Datei index. */
-    private void setFileFraction(int index, double fileFraction) {
-        long before = 0;
-        for (int i = 0; i < index && i < weights.length; i++) before += weights[i];
-        weightBefore = before;
+    /** Updates the overall progress from the progress (0..1) of file index. */
+    private synchronized void setFileFraction(int index, double fileFraction) {
         double f = Math.max(0d, Math.min(1d, fileFraction));
-        double overall = (weightBefore + (index < weights.length ? weights[index] : 0) * f) / (double) weightTotal;
-        if (overall > st.fraction || fileFraction == 0d) st.fraction = Math.min(1d, overall);
+        if (f > fractions[index]) {
+            weightedDone += weights[index] * (f - fractions[index]);
+            fractions[index] = f;
+            st.fraction = Math.min(1d, weightedDone / weightTotal);
+        }
         st.notifyProgress();
     }
 
@@ -234,13 +293,13 @@ final class Converter {
      * schreibt sie als MP3 (LAME) oder AAC (MediaCodec-Encoder).
      * Unterstützt Schneiden und Aufteilen; gibt bei Aufteilen mehrere Dateien zurück.
      */
-    private List<TempOutput> convert(File inFile, int index) throws Exception {
+    private List<TempOutput> convert(File inFile, int index, String displayName)
+            throws Exception {
         final int bitrate = st.bitrate;
         final boolean aacOutput = st.aacOutput;
         final long cutStartUs = st.cutStartUs;
         final long cutEndUs = st.cutEndUs;
         final long chunkDurationUs = st.chunkDurationUs;
-        final String displayName = st.currentName;
 
         List<TempOutput> results = new ArrayList<>();
 
@@ -448,11 +507,11 @@ final class Converter {
                             if (effectiveDurUs > 0) {
                                 long elapsed = pts - cutStartUs;
                                 int pct = (int) Math.max(0, Math.min(99, elapsed * 100.0 / effectiveDurUs));
-                                st.encodePercent = pct;
+                                if (isLead(index)) st.encodePercent = pct;
                                 setFileFraction(index, SHARE_COPY + SHARE_ENCODE * pct / 100d);
                                 if (pct / 10 != lastLoggedTen) {
                                     lastLoggedTen = pct / 10;
-                                    DebugLog.i(TAG, "Encoding " + pct + " %");
+                                    DebugLog.i(TAG, "File " + (index + 1) + ": encoding " + pct + " %");
                                 }
                             }
                         }
@@ -474,7 +533,7 @@ final class Converter {
             }
 
             long totalNs = System.nanoTime() - loopStartNs;
-            DebugLog.i(TAG, "Timing: total=" + totalNs / 1_000_000 + " ms, decoderWait="
+            DebugLog.i(TAG, "File " + (index + 1) + " timing: total=" + totalNs / 1_000_000 + " ms, decoderWait="
                     + waitNs / 1_000_000 + " ms, lame=" + lameNs / 1_000_000 + " ms, write="
                     + writeNs / 1_000_000 + " ms, other="
                     + (totalNs - waitNs - lameNs - writeNs) / 1_000_000 + " ms, buffers=" + buffers);
