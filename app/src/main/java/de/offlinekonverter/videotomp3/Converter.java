@@ -326,27 +326,32 @@ final class Converter {
             final long TIMEOUT_US = 10_000L;
             long lastActivity = SystemClock.elapsedRealtime();
             int lastLoggedTen = -1;
+            // Timing (nanoseconds), to find the slow stage
+            long waitNs = 0, lameNs = 0, writeNs = 0, buffers = 0;
+            final long loopStartNs = System.nanoTime();
 
             while (!sawOutputEOS) {
                 if (st.cancelRequested) throw new IOException(ctx.getString(R.string.err_stopped));
 
-                if (!sawInputEOS) {
-                    int inIdx = decoder.dequeueInputBuffer(TIMEOUT_US);
-                    if (inIdx >= 0) {
-                        ByteBuffer ib = decoder.getInputBuffer(inIdx);
-                        int sz = ib == null ? -1 : extractor.readSampleData(ib, 0);
-                        if (sz < 0) {
-                            decoder.queueInputBuffer(inIdx, 0, 0, 0,
-                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM);
-                            sawInputEOS = true;
-                        } else {
-                            decoder.queueInputBuffer(inIdx, 0, sz, extractor.getSampleTime(), 0);
-                            extractor.advance();
-                        }
+                // Fill every free input buffer without waiting, so the decoder never starves.
+                while (!sawInputEOS) {
+                    int inIdx = decoder.dequeueInputBuffer(0);
+                    if (inIdx < 0) break;
+                    ByteBuffer ib = decoder.getInputBuffer(inIdx);
+                    int sz = ib == null ? -1 : extractor.readSampleData(ib, 0);
+                    if (sz < 0) {
+                        decoder.queueInputBuffer(inIdx, 0, 0, 0,
+                                MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                        sawInputEOS = true;
+                    } else {
+                        decoder.queueInputBuffer(inIdx, 0, sz, extractor.getSampleTime(), 0);
+                        extractor.advance();
                     }
                 }
 
+                long t0 = System.nanoTime();
                 int outIdx = decoder.dequeueOutputBuffer(info, TIMEOUT_US);
+                waitNs += System.nanoTime() - t0;
 
                 if (outIdx >= 0) {
                     boolean isEOS = (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
@@ -422,10 +427,15 @@ final class Converter {
                                 if (perCh > 0) {
                                     int est = (int) (perCh * 1.25) + 7200;
                                     if (mp3buf == null || mp3buf.length < est) mp3buf = new byte[est];
+                                    long t1 = System.nanoTime();
                                     int enc = (channels == 2)
                                             ? lame.encodeBufferInterLeaved(pcm, perCh, mp3buf)
                                             : lame.encode(pcm, pcm, perCh, mp3buf);
+                                    long t2 = System.nanoTime();
                                     if (enc > 0) currentOut.write(mp3buf, 0, enc);
+                                    lameNs += t2 - t1;
+                                    writeNs += System.nanoTime() - t2;
+                                    buffers++;
                                 }
                             } else {
                                 byte[] pcmBytes = new byte[info.size];
@@ -462,6 +472,12 @@ final class Converter {
                     }
                 }
             }
+
+            long totalNs = System.nanoTime() - loopStartNs;
+            DebugLog.i(TAG, "Timing: total=" + totalNs / 1_000_000 + " ms, decoderWait="
+                    + waitNs / 1_000_000 + " ms, lame=" + lameNs / 1_000_000 + " ms, write="
+                    + writeNs / 1_000_000 + " ms, other="
+                    + (totalNs - waitNs - lameNs - writeNs) / 1_000_000 + " ms, buffers=" + buffers);
 
             // ── Letzten Encoder leeren ──────────────────────────────────────
             if (encReady) {
