@@ -5,7 +5,8 @@
 #include "AndroidLame.h"
 #include <jni.h>
 
-lame_global_flags *glf;
+// One encoder per thread, so several files can be converted at the same time.
+static __thread lame_global_flags *glf;
 
 JNIEXPORT void JNICALL Java_com_naman14_androidlame_AndroidLame_initializeDefault(
         JNIEnv *env, jclass cls) {
